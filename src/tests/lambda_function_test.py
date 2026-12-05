@@ -97,7 +97,7 @@ def test_lambda_handler_jwt_route_success():
     body = json.loads(response['body'])
     assert 'token' in body
     decoded = jwt.decode(body['token'], lf.SECRET_KEY, algorithms=['HS256'])
-    assert decoded['cpf'] == '529.982.247-25'
+    assert decoded['cpf'] == '52998224725'
 
 
 def test_lambda_handler_jwt_route_missing_body():
@@ -128,9 +128,9 @@ def test_lambda_handler_jwt_route_invalid_cpf():
 # lambda_handler routing when resource does not match any known route
 # ---------------------------------------------------------------------------
 
-def test_lambda_handler_unmatched_route_returns_none():
+def test_lambda_handler_unmatched_route_returns_404():
     event = {'resource': '/unknown', 'httpMethod': 'POST'}
-    assert lf.lambda_handler(event, None) is None
+    assert lf.lambda_handler(event, None)['statusCode'] == 404
 
 
 def test_lambda_handler_missing_resource_key_raises_keyerror():
@@ -261,3 +261,115 @@ def test_lambda_handler_get_cliente_not_found(mock_dynamodb):
     }
     response = lf.lambda_handler(event, None)
     assert response['statusCode'] == 404
+
+
+# ---------------------------------------------------------------------------
+# F2: CPF normalizado, token do mesmo CPF, entradas malformadas
+# ---------------------------------------------------------------------------
+
+def _evento_cliente(headers, body):
+    return {'resource': '/cliente', 'httpMethod': 'POST', 'headers': headers, 'body': body}
+
+
+_BODY_VALIDO = json.dumps({
+    'cpf': '529.982.247-25', 'email': 'fulano@example.com', 'nome': 'Fulano de Tal'})
+
+
+@patch('lambda_function.dynamodb')
+def test_salvar_cliente_grava_cpf_normalizado(mock_dynamodb):
+    mock_table = MagicMock()
+    mock_dynamodb.Table.return_value = mock_table
+
+    response = lf.lambda_handler(
+        _evento_cliente({'Authorization': f'Bearer {_valid_token()}'}, _BODY_VALIDO), None)
+
+    assert response['statusCode'] == 200
+    assert mock_table.put_item.call_args.kwargs['Item']['cpf'] == '52998224725'
+
+
+@patch('lambda_function.dynamodb')
+def test_salvar_cliente_token_de_outro_cpf_retorna_401(mock_dynamodb):
+    outro = jwt.encode({'cpf': '11144477735', 'exp': datetime.datetime.utcnow()
+                        + datetime.timedelta(minutes=2)}, lf.SECRET_KEY, algorithm='HS256')
+
+    response = lf.lambda_handler(
+        _evento_cliente({'Authorization': f'Bearer {outro}'}, _BODY_VALIDO), None)
+
+    assert response['statusCode'] == 401
+    mock_dynamodb.Table.return_value.put_item.assert_not_called()
+
+
+@patch('lambda_function.dynamodb')
+def test_salvar_cliente_authorization_malformado_retorna_401(mock_dynamodb):
+    for valor in ['Bearer', 'Token abc', '', 'Bearer a b']:
+        response = lf.lambda_handler(_evento_cliente({'authorization': valor}, _BODY_VALIDO), None)
+        assert response['statusCode'] == 401, valor
+
+
+@patch('lambda_function.dynamodb')
+def test_salvar_cliente_body_nulo_retorna_400(mock_dynamodb):
+    for body in [None, 'null', '[]', 'not-json']:
+        response = lf.lambda_handler(
+            _evento_cliente({'Authorization': f'Bearer {_valid_token()}'}, body), None)
+        assert response['statusCode'] == 400, body
+
+
+@patch('lambda_function.dynamodb')
+def test_get_cliente_cpf_invalido_retorna_400(mock_dynamodb):
+    event = {'resource': '/cliente/{cpf}', 'httpMethod': 'GET', 'pathParameters': {'cpf': '123'}}
+    assert lf.lambda_handler(event, None)['statusCode'] == 400
+    mock_dynamodb.Table.return_value.get_item.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# F2: authorizer TOKEN do API Gateway
+# ---------------------------------------------------------------------------
+
+_METHOD_ARN = 'arn:aws:execute-api:us-east-1:123456789012:abc123/dev/POST/api/v1/pedidos'
+
+
+def _evento_authorizer(token):
+    return {'type': 'TOKEN', 'authorizationToken': token, 'methodArn': _METHOD_ARN}
+
+
+def test_authorizer_token_valido_permite_todo_o_stage():
+    resposta = lf.lambda_handler(_evento_authorizer(f'Bearer {_valid_token()}'), None)
+
+    statement = resposta['policyDocument']['Statement'][0]
+    assert statement['Effect'] == 'Allow'
+    assert statement['Resource'] == 'arn:aws:execute-api:us-east-1:123456789012:abc123/dev/*/*'
+    assert resposta['principalId'] == '52998224725'
+    assert resposta['context'] == {'cpf': '52998224725'}
+
+
+def test_authorizer_nega_token_ausente_malformado_ou_expirado():
+    expirado = jwt.encode({'cpf': '52998224725', 'exp': datetime.datetime.utcnow()
+                           - datetime.timedelta(minutes=1)}, lf.SECRET_KEY, algorithm='HS256')
+    sem_cpf = jwt.encode({'exp': datetime.datetime.utcnow() + datetime.timedelta(minutes=1)},
+                         lf.SECRET_KEY, algorithm='HS256')
+    for token in ['', 'Bearer', f'Token {_valid_token()}', f'Bearer {expirado}',
+                  'Bearer lixo', f'Bearer {sem_cpf}']:
+        try:
+            lf.lambda_handler(_evento_authorizer(token), None)
+            assert False, f'esperava Unauthorized para {token!r}'
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            assert str(e) == 'Unauthorized'
+
+
+# ---------------------------------------------------------------------------
+# F2: segredo do JWT vem do Secrets Manager quando JWT_SECRET_ARN existe
+# ---------------------------------------------------------------------------
+
+@patch('lambda_function.boto3')
+def test_segredo_jwt_lido_do_secrets_manager(mock_boto3, monkeypatch):
+    monkeypatch.setenv('JWT_SECRET_ARN', 'arn:aws:secretsmanager:us-east-1:1:secret:jwt')
+    mock_boto3.client.return_value.get_secret_value.return_value = {'SecretString': 's3cr3t'}
+
+    assert lf._carregar_segredo_jwt() == 's3cr3t'  # pylint: disable=protected-access
+    mock_boto3.client.assert_called_once_with('secretsmanager')
+
+
+def test_segredo_jwt_sem_arn_usa_env(monkeypatch):
+    monkeypatch.delenv('JWT_SECRET_ARN', raising=False)
+    monkeypatch.setenv('JWT_SECRET', 'local')
+    assert lf._carregar_segredo_jwt() == 'local'  # pylint: disable=protected-access

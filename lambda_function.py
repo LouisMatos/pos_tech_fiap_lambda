@@ -13,10 +13,33 @@ dynamodb = boto3.resource('dynamodb')
 # Nome da tabela varia por ambiente (Customers-dev/hom/prod) - ver pos_tech_fiap_db/envs
 TABLE_NAME = os.environ['DYNAMODB_TABLE_NAME']
 
-# Sem default inseguro - falha explicito se a env var nao estiver setada no ambiente
-SECRET_KEY = os.environ['JWT_SECRET']
+
+def _carregar_segredo_jwt():
+    # Na AWS o segredo vem do Secrets Manager (JWT_SECRET_ARN), lido uma vez no
+    # cold start. JWT_SECRET em env fica para testes/local. Sem nenhum dos dois
+    # falha explicito: nao existe default inseguro.
+    arn = os.environ.get('JWT_SECRET_ARN')
+    if arn:
+        return boto3.client('secretsmanager').get_secret_value(SecretId=arn)['SecretString']
+    return os.environ['JWT_SECRET']
+
+
+SECRET_KEY = _carregar_segredo_jwt()
+
+
+def _resposta(status, mensagem):
+    return {'statusCode': status, 'body': json.dumps({'message': mensagem})}
+
+
+def normalizar_cpf(cpf):
+    return re.sub('[^0-9]', '', cpf or '')
+
 
 def lambda_handler(event, context):  # pylint: disable=unused-argument
+    # Mesma funcao atende o authorizer TOKEN do API Gateway (rotas do EKS)
+    if event.get('type') == 'TOKEN':
+        return autorizar(event)
+
     # Extrai a rota e o método HTTP do evento
     rota = event['resource']
     metodo_http = event['httpMethod']
@@ -40,7 +63,33 @@ def lambda_handler(event, context):  # pylint: disable=unused-argument
         return pegar_cliente_lambda(event)
 
     # Rota/método sem handler correspondente
-    return None
+    return _resposta(404, 'Rota não encontrada.')
+
+
+def autorizar(event):
+    # Authorizer TOKEN: Allow em todo o stage (o resultado fica em cache por
+    # token, entao a policy nao pode depender do metodo/rota da 1a chamada).
+    # Qualquer falha vira 401 no API Gateway via Exception('Unauthorized').
+    partes = (event.get('authorizationToken') or '').split(' ')
+    if len(partes) != 2 or partes[0].lower() != 'bearer':
+        raise Exception('Unauthorized')  # pylint: disable=broad-exception-raised
+    claims = verify_jwt(partes[1])
+    if 'error' in claims or not claims.get('cpf'):
+        raise Exception('Unauthorized')  # pylint: disable=broad-exception-raised
+
+    api_arn, stage = event['methodArn'].split('/')[:2]
+    return {
+        'principalId': claims['cpf'],
+        'policyDocument': {
+            'Version': '2012-10-17',
+            'Statement': [{
+                'Action': 'execute-api:Invoke',
+                'Effect': 'Allow',
+                'Resource': f'{api_arn}/{stage}/*/*',
+            }],
+        },
+        'context': {'cpf': claims['cpf']},
+    }
 
 
 def validar_cpf(cpf):
@@ -90,9 +139,9 @@ def gerar_token_jwt_lambda(event):
             'body': json.dumps({'message': 'CPF inválido ou obrigatório.'})
         }
 
-    # Dados a serem incluídos no token
+    # Dados a serem incluídos no token (CPF só com dígitos, igual ao gravado)
     payload = {
-        'cpf': cpf_usuario,
+        'cpf': normalizar_cpf(cpf_usuario),
         'exp': datetime.datetime.utcnow() + datetime.timedelta(minutes=2)
     }
 
@@ -111,9 +160,11 @@ def pegar_cliente_lambda(event):
 
     # Extrai o CPF do parâmetro de caminho da requisição
     cpf = event['pathParameters']['cpf']
+    if not validar_cpf(cpf):
+        return _resposta(400, 'CPF inválido.')
 
     # Limpa o CPF para manter apenas dígitos
-    cpf = ''.join(filter(str.isdigit, cpf))
+    cpf = normalizar_cpf(cpf)
 
     # Busca o cliente pelo CPF
     try:
@@ -160,13 +211,14 @@ def verify_jwt(token):
 
 # Path: src/lambda_salva_cliente.py
 def salvar_cliente_lambda(event):
-    headers = event.get('headers', {})
-    token = next(
-        (value.split(' ')[1] for key, value in headers.items() if key.lower() == 'authorization'),
-        None
+    headers = event.get('headers') or {}
+    autorizacao = next(
+        (value for key, value in headers.items() if key.lower() == 'authorization'), ''
     )
+    partes = (autorizacao or '').split(' ')
+    token = partes[1] if len(partes) == 2 and partes[0].lower() == 'bearer' else None
 
-    if token is None:
+    if not token:
         return {
             'statusCode': 401,
             'body': json.dumps({'message': 'Unauthorized: No token provided'})
@@ -180,8 +232,10 @@ def salvar_cliente_lambda(event):
         }
 
     try:
-        body = json.loads(event.get('body', '{}'))
+        body = json.loads(event.get('body') or 'null')
     except json.JSONDecodeError:
+        body = None
+    if not isinstance(body, dict):
         return {
             'statusCode': 400,
             'body': json.dumps({'message': 'Invalid request body or not in JSON format'})
@@ -201,6 +255,10 @@ def salvar_cliente_lambda(event):
             'statusCode': 400,
             'body': json.dumps({'message': 'CPF inválido. O CPF deve conter 11 dígitos numéricos.'})
         }
+    cpf = normalizar_cpf(cpf)
+    # Token do /jwt identifica um CPF: só cadastra esse mesmo CPF
+    if normalizar_cpf(verification_result.get('cpf')) != cpf:
+        return _resposta(401, 'Token não pertence a este CPF.')
     if not validar_email_1(email):
         return {
             'statusCode': 400,
