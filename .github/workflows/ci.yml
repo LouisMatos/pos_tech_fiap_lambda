@@ -29,6 +29,8 @@ jobs:
       env:
         JWT_SECRET: test-secret-not-for-real-use
         DYNAMODB_TABLE_NAME: Customers-test
+        # boto3 cria o cliente do DynamoDB no import do módulo e exige região
+        AWS_DEFAULT_REGION: us-east-1
       run: |
         pytest --cov=lambda_function --cov-report=xml --cov-report=term --cov-fail-under=85 src/tests/
 
