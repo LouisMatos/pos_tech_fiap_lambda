@@ -54,7 +54,8 @@ jobs:
 
   publish:
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    # imagem arm64 nativa: nodes (t4g) e Lambda de todos os ambientes sao Graviton
+    runs-on: ubuntu-24.04-arm
     needs: code-analisys
     outputs:
       image_tag: ${{ steps.image.outputs.image_tag }}
